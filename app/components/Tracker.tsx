@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { Bell, Camera, Trash2 } from "lucide-react";
+import { Bell, Camera, Trash2, CheckCircle, Circle } from "lucide-react";
 import { motion } from "framer-motion";
 
 const DAYS_TOTAL = 75;
@@ -63,6 +63,7 @@ export default function Tracker() {
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [cameraOn, setCameraOn] = useState(false);
+  const [videoReady, setVideoReady] = useState(false);
 
   // initialize today's slot if not set
   useEffect(() => {
@@ -101,6 +102,15 @@ export default function Tracker() {
 
   function handleFile(index: number, file?: File) {
     if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      alert("Please select a valid image file.");
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      // 10MB limit
+      alert("File size too large. Please select an image under 10MB.");
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       const data = reader.result as string;
@@ -113,23 +123,80 @@ export default function Tracker() {
       days[index].done = Object.values(days[index].checks).every(Boolean);
       setState((s) => save({ ...s, days }));
     };
+    reader.onerror = () => {
+      alert("Error reading file. Please try again.");
+    };
     reader.readAsDataURL(file);
   }
 
   async function startCamera() {
+    if (location.protocol !== "https:" && location.hostname !== "localhost") {
+      alert("Camera access requires HTTPS. Please use a secure connection.");
+      return;
+    }
+
     try {
-      const s = await navigator.mediaDevices.getUserMedia({ video: true });
-      if (videoRef.current) {
-        videoRef.current.srcObject = s;
-        videoRef.current.onloadedmetadata = () => {
-          if (videoRef.current) {
-            videoRef.current.play();
-          }
-        };
-      }
+      const constraints: MediaStreamConstraints = {
+        video: {
+          facingMode: "user",
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+        audio: false,
+      };
+
+      console.log("Requesting camera with constraints:", constraints);
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      console.log("Got stream:", stream);
+
+      if (!videoRef.current) throw new Error("Video ref missing");
+      // Make sure video element is muted so autoplay is allowed
+      videoRef.current.muted = true;
+      // attach stream
+      videoRef.current.srcObject = stream;
+
+      // set playsInline (important on iOS/Safari)
+      videoRef.current.playsInline = true; // TS may need cast
+
+      // Wait for metadata then attempt play, with error handling
+      videoRef.current.onloadedmetadata = async () => {
+        try {
+          await videoRef.current!.play();
+          console.log(
+            "Video playing, videoWidth:",
+            videoRef.current!.videoWidth,
+            "videoHeight:",
+            videoRef.current!.videoHeight
+          );
+          setVideoReady(true);
+        } catch (playErr) {
+          console.error("video.play() failed:", playErr);
+          alert(
+            "Failed to start video playback. Check permissions and autoplay settings."
+          );
+        }
+      };
+
       setCameraOn(true);
-    } catch (e) {
-      alert("Camera permission denied or camera not available");
+    } catch (e: unknown) {
+      console.error("startCamera error:", e);
+      let message = "Camera not available.";
+      if (e instanceof Error) {
+        if ((e as any).name === "NotAllowedError") {
+          message =
+            "Camera permission denied. Please allow camera access in browser settings.";
+        } else if ((e as any).name === "NotFoundError") {
+          message = "No camera found on this device.";
+        } else if ((e as any).name === "NotReadableError") {
+          message = "Camera is already in use by another application.";
+        } else if ((e as any).name === "OverconstrainedError") {
+          message =
+            "Requested camera constraints cannot be satisfied by any device.";
+        } else {
+          message = e.message || String(e);
+        }
+      }
+      alert(message);
     }
   }
 
@@ -141,37 +208,55 @@ export default function Tracker() {
       v.srcObject = null;
     }
     setCameraOn(false);
+    setVideoReady(false);
   }
 
   function capture(index: number) {
     const v = videoRef.current;
-    if (!v || !v.videoWidth || !v.videoHeight) {
-      alert("Camera not ready. Please wait for the video to load.");
+    if (!v) {
+      alert("Camera not initialized.");
       return;
     }
-    const c = document.createElement("canvas");
-    c.width = v.videoWidth;
-    c.height = v.videoHeight;
-    const ctx = c.getContext("2d");
-    if (!ctx) {
-      alert("Canvas context not available");
+    // If no dimensions yet, warn user
+    if (!v.videoWidth || !v.videoHeight) {
+      alert(
+        "Camera not ready — video dimensions not available yet. Please wait a moment."
+      );
       return;
     }
-    ctx.drawImage(v, 0, 0, c.width, c.height);
-    const data = c.toDataURL("image/png");
-    const days = [...state.days];
-    days[index] = {
-      ...days[index],
-      photo: data,
-      checks: { ...days[index].checks, photo: true },
-    };
-    days[index].done = Object.values(days[index].checks).every(Boolean);
-    setState((s) => save({ ...s, days }));
-    stopCamera();
+    try {
+      const c = document.createElement("canvas");
+      c.width = v.videoWidth;
+      c.height = v.videoHeight;
+      const ctx = c.getContext("2d");
+      if (!ctx) {
+        alert("Canvas context not available");
+        return;
+      }
+      ctx.drawImage(v, 0, 0, c.width, c.height);
+      const data = c.toDataURL("image/png");
+      const days = [...state.days];
+      days[index] = {
+        ...days[index],
+        photo: data,
+        checks: { ...days[index].checks, photo: true },
+      };
+      days[index].done = Object.values(days[index].checks).every(Boolean);
+      setState((s) => save({ ...s, days }));
+      stopCamera();
+    } catch (e) {
+      console.error("Failed to capture photo:", e);
+      alert("Failed to capture photo. Please try again.");
+    }
   }
 
   function resetAll() {
-    if (!confirm("Reset progress and start from Day 1?")) return;
+    if (
+      !confirm(
+        "Reset progress and start from Day 1? This will delete all your progress."
+      )
+    )
+      return;
     const fresh = makeInitial();
     setState(save(fresh));
   }
@@ -247,9 +332,9 @@ export default function Tracker() {
   const tIdx = todayIndex();
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 md:gap-6">
       <div className="lg:col-span-2">
-        <div className="flex items-center justify-between mb-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between mb-4 gap-2">
           <div>
             <h2 className="text-lg font-medium text-gray-900">
               {"Today's"} Checklist
@@ -259,146 +344,209 @@ export default function Tracker() {
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <button
+            <motion.button
               onClick={() => {
                 Notification.requestPermission();
                 alert("Notification permission requested.");
               }}
-              className="px-3 py-2 rounded bg-slate-100 hover:bg-slate-200 text-gray-700"
+              className="p-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-gray-700 transition-colors"
+              whileHover={{ scale: 1.1 }}
+              whileTap={{ scale: 0.9 }}
+              title="Enable Notifications"
             >
               <Bell size={16} />
-            </button>
-            <button
+            </motion.button>
+            <motion.button
               onClick={() => resetAll()}
-              className="px-3 py-2 rounded bg-red-600 text-white hover:opacity-95"
+              className="p-2 rounded-lg bg-red-600 text-white hover:bg-red-700 transition-colors"
+              whileHover={{ scale: 1.1 }}
+              whileTap={{ scale: 0.9 }}
+              title="Reset Progress"
             >
-              <Trash2 size={14} /> Reset
-            </button>
+              <Trash2 size={14} />
+            </motion.button>
           </div>
         </div>
 
-        <div className="bg-neutral-50 rounded-2xl p-4 shadow">
+        <motion.div
+          className="bg-neutral-50 rounded-2xl p-4 shadow-lg"
+          initial={{ opacity: 0, y: 20 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.5 }}
+        >
           {tIdx === -1 ? (
             <div className="p-6 text-sm text-gray-600">
               {" Today's"} slot not initialized — reload to create it.
             </div>
           ) : (
-            <div>
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={{ duration: 0.3, delay: 0.2 }}
+            >
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="sm:col-span-2">
+                  <h3 className="font-medium text-gray-900 mb-2">
+                    Daily Tasks
+                  </h3>
+                </div>
                 {Object.entries(state.days[tIdx].checks).map(([k, v]) => (
-                  <label
+                  <motion.label
                     key={k}
-                    className="flex items-center gap-3 p-3 bg-white rounded shadow-sm"
+                    className="flex items-center gap-3 p-3 bg-white rounded-lg shadow-sm hover:shadow-md transition-shadow cursor-pointer"
+                    whileHover={{ scale: 1.02 }}
+                    whileTap={{ scale: 0.98 }}
                   >
-                    <input
-                      type="checkbox"
-                      checked={v as boolean}
-                      onChange={() => toggle(tIdx, k as keyof Checks)}
-                    />
-                    <span className="capitalize text-sm text-gray-700">
+                    <div className="relative">
+                      <input
+                        type="checkbox"
+                        checked={v as boolean}
+                        onChange={() => toggle(tIdx, k as keyof Checks)}
+                        className="sr-only"
+                      />
+                      {v ? (
+                        <CheckCircle className="w-5 h-5 text-green-600" />
+                      ) : (
+                        <Circle className="w-5 h-5 text-gray-400" />
+                      )}
+                    </div>
+                    <span
+                      className={`text-sm ${
+                        v ? "text-gray-900 font-medium" : "text-gray-700"
+                      }`}
+                    >
                       {labelFor(k)}
                     </span>
-                  </label>
+                  </motion.label>
                 ))}
               </div>
 
               <div className="mt-4">
                 <h3 className="font-medium text-gray-900">Photo</h3>
-                <div className="mt-2 flex gap-3 items-start">
+                <div className="mt-2 flex flex-col sm:flex-row gap-3 items-start">
                   <div>
                     {state.days[tIdx].photo ? (
                       <img
                         src={state.days[tIdx].photo as string}
-                        className="w-40 h-40 object-cover rounded-lg shadow"
+                        className="w-32 h-32 sm:w-40 sm:h-40 object-cover rounded-lg shadow"
                       />
                     ) : (
-                      <div className="w-40 h-40 bg-white rounded-lg flex items-center justify-center">
+                      <div className="w-32 h-32 sm:w-40 sm:h-40 bg-white rounded-lg flex items-center justify-center text-sm text-gray-500">
                         No Photo
                       </div>
                     )}
                   </div>
 
-                  <div className="flex flex-col gap-2">
+                  <div className="flex flex-col gap-2 w-full sm:w-auto">
                     <input
                       type="file"
                       accept="image/*"
                       onChange={(e) => handleFile(tIdx, e.target.files?.[0])}
                     />
+                    <video
+                      ref={videoRef}
+                      className={`w-full h-full rounded bg-black/50 ${
+                        cameraOn ? "" : "hidden"
+                      }`}
+                      autoPlay
+                      muted
+                      playsInline
+                    />
                     {cameraOn ? (
-                      <div>
-                        <video
-                          ref={videoRef}
-                          className="w-48 h-36 rounded bg-black"
-                          autoPlay
-                        />
-                        <div className="mt-2 flex gap-2">
-                          <button
-                            onClick={() => capture(tIdx)}
-                            className="px-3 py-1 rounded bg-green-600 text-white"
-                          >
-                            Capture
-                          </button>
-                          <button
-                            onClick={() => stopCamera()}
-                            className="px-3 py-1 rounded bg-slate-200"
-                          >
-                            Stop
-                          </button>
-                        </div>
+                      <div className="mt-2 flex gap-2">
+                        <motion.button
+                          onClick={() => capture(tIdx)}
+                          className="px-3 py-2 rounded-lg bg-green-600 text-white font-medium"
+                          whileHover={{ scale: 1.05 }}
+                          whileTap={{ scale: 0.95 }}
+                        >
+                          Capture
+                        </motion.button>
+                        <motion.button
+                          onClick={() => stopCamera()}
+                          className="px-3 py-2 rounded-lg bg-slate-200 text-gray-700 font-medium"
+                          whileHover={{ scale: 1.05 }}
+                          whileTap={{ scale: 0.95 }}
+                        >
+                          Stop
+                        </motion.button>
                       </div>
                     ) : (
-                      <button
+                      <motion.button
                         onClick={() => startCamera()}
-                        className="px-3 py-1 rounded bg-blue-600 text-white flex items-center gap-2"
+                        className="px-3 py-2 rounded-lg bg-blue-600 text-white flex items-center gap-2 font-medium"
+                        whileHover={{ scale: 1.05 }}
+                        whileTap={{ scale: 0.95 }}
                       >
                         <Camera size={14} /> Use Camera
-                      </button>
+                      </motion.button>
                     )}
                   </div>
                 </div>
 
-                <div className="mt-4 text-sm text-gray-700">
+                <motion.div
+                  className={`mt-4 p-3 rounded-lg text-sm font-medium ${
+                    state.days[tIdx].done
+                      ? "bg-green-50 text-green-800 border border-green-200"
+                      : "bg-yellow-50 text-yellow-800 border border-yellow-200"
+                  }`}
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.3 }}
+                >
                   Status:{" "}
                   <strong>
                     {state.days[tIdx].done ? "Complete" : "Incomplete"}
                   </strong>
-                </div>
+                </motion.div>
               </div>
-            </div>
+            </motion.div>
           )}
-        </div>
+        </motion.div>
 
         <div className="mt-6">
           <h3 className="text-lg font-medium text-gray-900">
             Progress Overview
           </h3>
-          <div className="grid grid-cols-6 gap-2 mt-3">
+          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2 mt-3">
             {state.days.map((d, i) => (
-              <div
+              <motion.div
                 key={i}
-                className={`p-2 rounded ${
+                className={`p-2 rounded-lg border transition-all duration-200 ${
                   d.done && d.date
-                    ? "bg-emerald-100"
+                    ? "bg-emerald-100 border-emerald-200 shadow-sm"
                     : d.date
-                    ? "bg-yellow-50"
-                    : "bg-slate-100"
+                    ? "bg-yellow-50 border-yellow-200"
+                    : "bg-slate-100 border-slate-200"
                 }`}
+                whileHover={{ scale: 1.05 }}
+                initial={{ opacity: 0, scale: 0.9 }}
+                animate={{ opacity: 1, scale: 1 }}
+                transition={{ duration: 0.2, delay: i * 0.01 }}
               >
-                <div className="text-xs text-gray-700">Day {i + 1}</div>
-                <div className="text-xs text-gray-600">{d.date || "-"}</div>
-                <div className="mt-1 text-sm">
-                  {d.done ? "✅" : d.date ? "•" : "—"}
+                <div className="text-xs font-medium text-gray-700">
+                  Day {i + 1}
                 </div>
-              </div>
+                <div className="text-xs text-gray-600">{d.date || "-"}</div>
+                <div className="mt-1 flex justify-center">
+                  {d.done ? (
+                    <CheckCircle className="w-4 h-4 text-emerald-600" />
+                  ) : d.date ? (
+                    <Circle className="w-4 h-4 text-yellow-500" />
+                  ) : (
+                    <div className="w-4 h-4 rounded-full bg-slate-300"></div>
+                  )}
+                </div>
+              </motion.div>
             ))}
           </div>
         </div>
       </div>
 
-      <aside className="p-4 bg-white rounded-2xl shadow">
+      <aside className="p-4 bg-white rounded-2xl shadow mt-6 lg:mt-0">
         <h4 className="font-medium text-gray-900">Quick Actions</h4>
         <div className="mt-3 flex flex-col gap-2">
-          <button
+          <motion.button
             onClick={() => {
               const idx = tIdx;
               if (idx === -1) return;
@@ -413,12 +561,14 @@ export default function Tracker() {
               days[idx].done = true;
               setState((s) => save({ ...s, days }));
             }}
-            className="px-3 py-2 rounded bg-indigo-600 text-white hover:bg-indigo-700"
+            className="px-4 py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors font-medium"
+            whileHover={{ scale: 1.05 }}
+            whileTap={{ scale: 0.95 }}
           >
             Mark All Checked
-          </button>
+          </motion.button>
 
-          <button
+          <motion.button
             onClick={() => {
               const a = JSON.stringify(state);
               const b = new Blob([a], { type: "application/json" });
@@ -428,25 +578,57 @@ export default function Tracker() {
               el.download = "75hard-progress.json";
               el.click();
             }}
-            className="px-3 py-2 rounded bg-slate-100 text-gray-700 hover:bg-slate-200"
+            className="px-4 py-2 rounded-lg bg-slate-100 text-gray-700 hover:bg-slate-200 transition-colors font-medium"
+            whileHover={{ scale: 1.05 }}
+            whileTap={{ scale: 0.95 }}
           >
             Export Progress
-          </button>
+          </motion.button>
 
-          <button
+          <motion.button
             onClick={() => {
-              if (confirm("Delete routine and reset to Day 1?"))
+              if (
+                confirm(
+                  "Delete routine and reset to Day 1? This will permanently delete all your progress."
+                )
+              )
                 setState(save(makeInitial()));
             }}
-            className="px-3 py-2 rounded bg-red-50 text-red-700 hover:bg-red-100"
+            className="px-4 py-2 rounded-lg bg-red-50 text-red-700 hover:bg-red-100 transition-colors font-medium"
+            whileHover={{ scale: 1.05 }}
+            whileTap={{ scale: 0.95 }}
           >
             Delete Routine
-          </button>
+          </motion.button>
         </div>
 
         <div className="mt-6 text-sm text-gray-600">
           <strong>Note:</strong> This app stores everything in the {"browser's"}{" "}
           <code>localStorage</code>. Clearing browser data will remove progress.
+        </div>
+
+        <div className="mt-6">
+          <h4 className="font-medium text-gray-900 mb-3">What is 75 Hard?</h4>
+          <div className="text-sm text-gray-600 space-y-2">
+            <p>
+              <strong>75 Hard</strong> is a 75-day mental toughness program
+              created by Andy Frisella. The challenge requires strict adherence
+              to these rules:
+            </p>
+            <ul className="list-disc list-inside space-y-1">
+              <li>Follow a diet with no cheat meals or alcohol</li>
+              <li>Complete two 45-minute workouts daily (one outdoors)</li>
+              <li>Drink a gallon of water each day</li>
+              <li>Read 10 pages of a non-fiction book daily</li>
+              <li>Take progress pictures daily</li>
+            </ul>
+            <p className="mt-2">
+              <strong>
+                If you miss a single day, you start over from Day 1.
+              </strong>{" "}
+              No exceptions, no excuses.
+            </p>
+          </div>
         </div>
       </aside>
     </div>
